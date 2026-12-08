@@ -1,0 +1,1967 @@
+name: Build Jarvis APK
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Create the Jarvis Android project
+        run: |
+          cat > settings.gradle.kts << 'JARVIS_EOF_0'
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositories { google(); mavenCentral() }
+          }
+          rootProject.name = "Jarvis"
+          include(":app")
+          JARVIS_EOF_0
+          cat > build.gradle.kts << 'JARVIS_EOF_1'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          JARVIS_EOF_1
+          cat > gradle.properties << 'JARVIS_EOF_2'
+          org.gradle.jvmargs=-Xmx2g
+          android.useAndroidX=false
+          kotlin.code.style=official
+          JARVIS_EOF_2
+          mkdir -p app
+          cat > app/build.gradle.kts << 'JARVIS_EOF_3'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+
+          android {
+              namespace = "com.jarvis.assistant"
+              compileSdk = 34
+              defaultConfig {
+                  applicationId = "com.jarvis.assistant"
+                  minSdk = 29
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          JARVIS_EOF_3
+          mkdir -p app/src/main
+          cat > app/src/main/AndroidManifest.xml << 'JARVIS_EOF_4'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.RECORD_AUDIO" />
+              <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.WAKE_LOCK" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+              <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+              <uses-permission android:name="android.permission.WRITE_SETTINGS" />
+              <uses-permission android:name="com.android.alarm.permission.SET_ALARM" />
+
+              <queries>
+                  <intent>
+                      <action android:name="android.intent.action.MAIN" />
+                      <category android:name="android.intent.category.LAUNCHER" />
+                  </intent>
+                  <intent>
+                      <action android:name="android.speech.RecognitionService" />
+                  </intent>
+              </queries>
+
+              <application
+                  android:label="Jarvis"
+                  android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+                  <activity android:name=".MainActivity" android:exported="true" android:windowSoftInputMode="adjustResize">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+                  <service
+                      android:name=".JarvisService"
+                      android:exported="false"
+                      android:foregroundServiceType="microphone" />
+              </application>
+          </manifest>
+          JARVIS_EOF_4
+          mkdir -p app/src/main/java/com/jarvis/assistant
+          cat > app/src/main/java/com/jarvis/assistant/MainActivity.kt << 'JARVIS_EOF_5'
+          package com.jarvis.assistant
+
+          import android.Manifest
+          import android.animation.ArgbEvaluator
+          import android.animation.ValueAnimator
+          import android.app.Activity
+          import android.app.AlertDialog
+          import android.content.ClipData
+          import android.content.ClipboardManager
+          import android.content.Context
+          import android.content.Intent
+          import android.content.IntentFilter
+          import android.content.pm.PackageManager
+          import android.graphics.Typeface
+          import android.graphics.drawable.GradientDrawable
+          import android.net.Uri
+          import android.os.BatteryManager
+          import android.os.Bundle
+          import android.os.Handler
+          import android.os.Looper
+          import android.provider.Settings
+          import android.text.InputType
+          import android.text.TextUtils
+          import android.view.Gravity
+          import android.view.HapticFeedbackConstants
+          import android.view.View
+          import android.view.inputmethod.EditorInfo
+          import android.widget.EditText
+          import android.widget.FrameLayout
+          import android.widget.HorizontalScrollView
+          import android.widget.LinearLayout
+          import android.widget.ScrollView
+          import android.widget.TextView
+          import android.widget.Toast
+          import java.text.SimpleDateFormat
+          import java.util.Date
+          import java.util.Locale
+          import kotlin.math.max
+          import kotlin.math.min
+
+          class MainActivity : Activity() {
+
+              private val BG = 0xFF03111A.toInt()
+              private val PANEL = 0xFF0A2230.toInt()
+              private val LINE = 0xFF14485C.toInt()
+              private val INK = 0xFFD8F6FF.toInt()
+              private val DIM = 0xFF7FB3C4.toInt()
+              private val CYAN = 0xFF4FE3FF.toInt()
+              private val GOLD = 0xFFFFB43A.toInt()
+
+              private val ui = Handler(Looper.getMainLooper())
+              private var accent = CYAN
+              private var anim: ValueAnimator? = null
+
+              private lateinit var reactor: ReactorView
+              private lateinit var backdrop: BackdropView
+              private lateinit var titleView: TextView
+              private lateinit var stateLbl: TextView
+              private lateinit var heardView: TextView
+              private var lastJarvisTv: TextView? = null
+              private lateinit var gear: TextView
+              private lateinit var chat: LinearLayout
+              private lateinit var scroll: ScrollView
+              private lateinit var panel: LinearLayout
+              private val sendBg = GradientDrawable()
+              private val tileValues = ArrayList<TextView>()
+              private val tileBars = ArrayList<View>()
+
+              private fun dpi(v: Int): Int = (v * resources.displayMetrics.density).toInt()
+              private fun withAlpha(c: Int, a: Float): Int = (c and 0x00FFFFFF) or ((a * 255).toInt() shl 24)
+
+              private fun box(fill: Int, stroke: Int): GradientDrawable = GradientDrawable().apply {
+                  setColor(fill)
+                  setStroke(dpi(1), stroke)
+                  cornerRadius = dpi(3).toFloat()
+              }
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  window.statusBarColor = BG
+                  window.navigationBarColor = BG
+
+                  val root = FrameLayout(this)
+                  backdrop = BackdropView(this)
+                  root.addView(backdrop, FrameLayout.LayoutParams(-1, -1))
+
+                  val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+                  root.addView(col, FrameLayout.LayoutParams(-1, -1))
+
+                  // header
+                  val header = FrameLayout(this)
+                  val titleBox = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      gravity = Gravity.CENTER
+                  }
+                  titleView = TextView(this).apply {
+                      this.text = "J.A.R.V.I.S."
+                      textSize = 20f
+                      typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+                      letterSpacing = .3f
+                      setTextColor(accent)
+                      gravity = Gravity.CENTER
+                  }
+                  titleBox.addView(titleView)
+                  titleBox.addView(TextView(this).apply {
+                      this.text = "JUST A RATHER VERY INTELLIGENT SYSTEM"
+                      textSize = 9f
+                      letterSpacing = .15f
+                      setTextColor(DIM)
+                      gravity = Gravity.CENTER
+                  })
+                  header.addView(titleBox, FrameLayout.LayoutParams(-1, -2).apply { topMargin = dpi(10) })
+                  gear = TextView(this).apply {
+                      this.text = "⚙"
+                      textSize = 22f
+                      gravity = Gravity.CENTER
+                      setTextColor(accent)
+                      background = GradientDrawable().apply {
+                          shape = GradientDrawable.OVAL
+                          setColor(0xB30A2230.toInt())
+                          setStroke(dpi(1), accent)
+                      }
+                      setOnClickListener {
+                          panel.visibility = if (panel.visibility == View.VISIBLE) View.GONE else View.VISIBLE
+                      }
+                  }
+                  header.addView(gear, FrameLayout.LayoutParams(dpi(44), dpi(44)).apply {
+                      gravity = Gravity.END
+                      topMargin = dpi(6)
+                      rightMargin = dpi(12)
+                  })
+                  col.addView(header, LinearLayout.LayoutParams(-1, -2))
+
+                  // status tiles
+                  val hud = LinearLayout(this).apply {
+                      orientation = LinearLayout.HORIZONTAL
+                      setPadding(dpi(9), dpi(8), dpi(9), 0)
+                  }
+                  for (name in listOf("TIME", "REPLY", "POWER", "BRAIN")) {
+                      val tile = LinearLayout(this).apply {
+                          orientation = LinearLayout.VERTICAL
+                          gravity = Gravity.CENTER_HORIZONTAL
+                          background = box(0x99041620.toInt(), withAlpha(accent, .3f))
+                      }
+                      val bar = View(this).apply { setBackgroundColor(accent) }
+                      tile.addView(bar, LinearLayout.LayoutParams(-1, dpi(2)))
+                      tile.addView(TextView(this).apply {
+                          this.text = name
+                          textSize = 8.5f
+                          letterSpacing = .2f
+                          setTextColor(DIM)
+                          gravity = Gravity.CENTER
+                      })
+                      val value = TextView(this).apply {
+                          textSize = 14f
+                          setTextColor(INK)
+                          gravity = Gravity.CENTER
+                          maxLines = 1
+                          ellipsize = TextUtils.TruncateAt.END
+                          setPadding(dpi(4), 0, dpi(4), dpi(3))
+                      }
+                      tile.addView(value)
+                      tileBars.add(bar)
+                      tileValues.add(value)
+                      hud.addView(tile, LinearLayout.LayoutParams(0, -2, 1f).apply {
+                          leftMargin = dpi(3)
+                          rightMargin = dpi(3)
+                      })
+                  }
+                  col.addView(hud, LinearLayout.LayoutParams(-1, -2))
+
+                  // reactor
+                  val dm = resources.displayMetrics
+                  val size = min(dm.widthPixels * 0.58f, dm.heightPixels * 0.25f).toInt()
+                  reactor = ReactorView(this).apply {
+                      setOnClickListener {
+                          if (JarvisBus.running && JarvisBus.state == "speaking") JarvisBus.interrupt?.invoke() else toggle()
+                      }
+                  }
+                  col.addView(reactor, LinearLayout.LayoutParams(size, size).apply {
+                      gravity = Gravity.CENTER_HORIZONTAL
+                      topMargin = dpi(6)
+                  })
+                  stateLbl = TextView(this).apply {
+                      textSize = 12f
+                      letterSpacing = .14f
+                      typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                      setTextColor(accent)
+                      gravity = Gravity.CENTER
+                  }
+                  col.addView(stateLbl, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dpi(4) })
+                  heardView = TextView(this).apply {
+                      textSize = 14f
+                      setTextColor(INK)
+                      setTypeface(null, Typeface.ITALIC)
+                      gravity = Gravity.CENTER
+                      maxLines = 2
+                      ellipsize = TextUtils.TruncateAt.END
+                      minHeight = dpi(22)
+                      setPadding(dpi(16), 0, dpi(16), 0)
+                  }
+                  col.addView(heardView, LinearLayout.LayoutParams(-1, -2))
+
+                  val chipRow = LinearLayout(this).apply {
+                      orientation = LinearLayout.HORIZONTAL
+                      setPadding(dpi(10), dpi(6), dpi(10), 0)
+                  }
+                  val quick = listOf(
+                      "Volume −" to "volume down", "Volume +" to "volume up",
+                      "Bright −" to "brightness down", "Bright +" to "brightness up",
+                      "Wi-Fi" to "turn on wifi", "Bluetooth" to "open bluetooth", "Time" to "what time is it"
+                  )
+                  for ((label, cmd) in quick) {
+                      chipRow.addView(TextView(this).apply {
+                          this.text = label
+                          textSize = 13f
+                          setTextColor(CYAN)
+                          setPadding(dpi(14), dpi(7), dpi(14), dpi(7))
+                          background = box(0x66062232, withAlpha(CYAN, .5f))
+                          setOnClickListener { sendCommand(cmd) }
+                      }, LinearLayout.LayoutParams(-2, -2).apply { rightMargin = dpi(8) })
+                  }
+                  col.addView(HorizontalScrollView(this).apply {
+                      isHorizontalScrollBarEnabled = false
+                      addView(chipRow)
+                  }, LinearLayout.LayoutParams(-1, -2))
+
+                  // chat
+                  chat = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(dpi(10), dpi(4), dpi(10), dpi(10))
+                  }
+                  scroll = ScrollView(this).apply {
+                      addView(chat)
+                      background = box(0x73031A22, withAlpha(CYAN, .25f))
+                  }
+                  col.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f).apply { setMargins(dpi(10), dpi(8), dpi(10), 0) })
+
+                  // input bar
+                  val bar = LinearLayout(this).apply {
+                      orientation = LinearLayout.HORIZONTAL
+                      setPadding(dpi(10), dpi(8), dpi(10), dpi(10))
+                  }
+                  val input = EditText(this).apply {
+                      hint = "Or type a command"
+                      setHintTextColor(DIM)
+                      setTextColor(INK)
+                      setSingleLine()
+                      imeOptions = EditorInfo.IME_ACTION_SEND
+                      background = box(PANEL, LINE)
+                      setPadding(dpi(12), dpi(10), dpi(12), dpi(10))
+                  }
+                  fun submit() {
+                      val t = input.text.toString().trim()
+                      input.setText("")
+                      if (t.isEmpty()) return
+                      sendCommand(t)
+                  }
+                  input.setOnEditorActionListener { _, _, _ -> submit(); true }
+                  sendBg.setColor(accent)
+                  sendBg.cornerRadius = dpi(3).toFloat()
+                  val send = TextView(this).apply {
+                      this.text = "SEND"
+                      textSize = 13f
+                      letterSpacing = .1f
+                      setTypeface(null, Typeface.BOLD)
+                      setTextColor(BG)
+                      gravity = Gravity.CENTER
+                      setPadding(dpi(20), 0, dpi(20), 0)
+                      background = sendBg
+                      setOnClickListener { submit() }
+                  }
+                  bar.addView(input, LinearLayout.LayoutParams(0, -2, 1f))
+                  bar.addView(send, LinearLayout.LayoutParams(-2, -1).apply { leftMargin = dpi(8) })
+                  col.addView(bar, LinearLayout.LayoutParams(-1, -2))
+
+                  // settings panel
+                  panel = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      visibility = View.GONE
+                      setPadding(dpi(14), dpi(10), dpi(14), dpi(14))
+                      background = box(0xF2082230.toInt(), CYAN)
+                  }
+                  panel.addView(TextView(this).apply {
+                      this.text = "SETTINGS"
+                      textSize = 12f
+                      letterSpacing = .2f
+                      setTextColor(CYAN)
+                  })
+                  fun action(label: String, run: () -> Unit) {
+                      panel.addView(TextView(this).apply {
+                          this.text = label
+                          textSize = 15f
+                          setTextColor(INK)
+                          setPadding(dpi(12), dpi(12), dpi(12), dpi(12))
+                          background = box(PANEL, LINE)
+                          setOnClickListener { run() }
+                      }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dpi(8) })
+                  }
+                  action("Add API key (ChatGPT, Groq or Claude)") { askKey() }
+                  action("Choose which brain answers") { chooseBrain() }
+                  action("Hearing: fast or accurate") { chooseHearing() }
+                  action("Web search: auto, always or off") { chooseWeb() }
+                  action("Add Fish Audio key (Jarvis voice)") { askFishKey() }
+                  action("Set voice model id") { askVoiceId() }
+                  action("Allow display over other apps") { overlay() }
+                  action("Allow changing brightness") {
+                      if (Settings.System.canWrite(this)) {
+                          Toast.makeText(this, "Already allowed.", Toast.LENGTH_SHORT).show()
+                      } else {
+                          startActivity(Intent(Settings.ACTION_MANAGE_WRITE_SETTINGS, Uri.parse("package:$packageName")))
+                      }
+                  }
+                  action("Battery: allow background") { startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)) }
+                  action("Clear chat") { chat.removeAllViews(); JarvisBus.buffer.clear() }
+                  root.addView(panel, FrameLayout.LayoutParams(-1, -2).apply {
+                      topMargin = dpi(58)
+                      leftMargin = dpi(12)
+                      rightMargin = dpi(12)
+                  })
+
+                  setContentView(root)
+
+                  JarvisBus.buffer.toList().forEach { addBubbleFromLine(it, false) }
+                  JarvisBus.sink = { line -> runOnUiThread { addBubbleFromLine(line, true) } }
+                  JarvisBus.stateSink = { s -> runOnUiThread { setUiState(s) } }
+                  JarvisBus.heardSink = { t -> runOnUiThread { heardView.text = t } }
+                  JarvisBus.appendSink = { t -> runOnUiThread { lastJarvisTv?.append(" " + t); toBottom() } }
+                  setUiState(if (JarvisBus.running) JarvisBus.state else "idle")
+                  if (JarvisBus.buffer.isEmpty()) addBubble(1, "At your service, boss. Tap the reactor to wake me.", true)
+                  tick.run()
+              }
+
+              override fun onDestroy() {
+                  JarvisBus.sink = null
+                  JarvisBus.stateSink = null
+                  JarvisBus.heardSink = null
+                  JarvisBus.appendSink = null
+                  ui.removeCallbacksAndMessages(null)
+                  anim?.cancel()
+                  super.onDestroy()
+              }
+
+              // ---------- live updates ----------
+
+              private val tick = object : Runnable {
+                  override fun run() {
+                      tileValues[0].text = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date())
+                      val ms = JarvisBus.lastReplyMs
+                      tileValues[1].text = if (ms <= 0L) "—" else String.format(Locale.US, "%.1fs", ms / 1000.0)
+                      tileValues[2].text = battery()
+                      tileValues[3].text = brainName()
+                      ui.postDelayed(this, 1000)
+                  }
+              }
+
+              private fun battery(): String {
+                  val i = registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED)) ?: return "n/a"
+                  val lvl = i.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
+                  val sc = max(1, i.getIntExtra(BatteryManager.EXTRA_SCALE, 100))
+                  val st = i.getIntExtra(BatteryManager.EXTRA_STATUS, -1)
+                  val charging = st == BatteryManager.BATTERY_STATUS_CHARGING || st == BatteryManager.BATTERY_STATUS_FULL
+                  return "${lvl * 100 / sc}%" + if (charging) " ⚡" else ""
+              }
+
+              private fun brainName(): String {
+                  val p = getSharedPreferences("jarvis", Context.MODE_PRIVATE)
+                  val provider = p.getString("provider", "openai") ?: "openai"
+                  if ((p.getString("key_$provider", "") ?: "").isEmpty()) return "No key"
+                  return when (provider) { "claude" -> "Claude"; "groq" -> "Groq"; else -> "ChatGPT" }
+              }
+
+              private fun setUiState(s: String) {
+                  val prev = reactor.state
+                  if ((s == "thinking" || s == "speaking") && prev != s) reactor.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                  reactor.state = s
+                  backdrop.speed = when (s) { "hearing", "speaking" -> 2.6f; "thinking" -> 1.8f; else -> 1f }
+                  stateLbl.text = when (s) {
+                      "listening" -> "LISTENING. SAY “JARVIS”."
+                      "hearing" -> "HEARING YOU…"
+                      "thinking" -> "THINKING…"
+                      "speaking" -> "SPEAKING. TAP THE CORE TO INTERRUPT."
+                      else -> "STANDBY. TAP THE CORE TO START."
+                  }
+                  val target = when (s) {
+                      "hearing" -> 0xFF6DFFD8.toInt()
+                      "thinking" -> GOLD
+                      "speaking" -> 0xFF7FC4FF.toInt()
+                      else -> CYAN
+                  }
+                  anim?.cancel()
+                  anim = ValueAnimator.ofObject(ArgbEvaluator(), accent, target).apply {
+                      duration = 500
+                      addUpdateListener { applyAccent(it.animatedValue as Int) }
+                      start()
+                  }
+              }
+
+              private fun applyAccent(c: Int) {
+                  accent = c
+                  reactor.accent = c
+                  backdrop.accent = c
+                  titleView.setTextColor(c)
+                  stateLbl.setTextColor(c)
+                  gear.setTextColor(c)
+                  tileBars.forEach { it.setBackgroundColor(c) }
+                  sendBg.setColor(c)
+              }
+
+              // ---------- chat bubbles ----------
+
+              private fun addBubbleFromLine(line: String, animate: Boolean) {
+                  when {
+                      line.startsWith("You: ") -> addBubble(2, line.removePrefix("You: "), false)
+                      line.startsWith("Jarvis: ") -> addBubble(1, line.removePrefix("Jarvis: "), animate)
+                      else -> addBubble(0, line, false)
+                  }
+              }
+
+              private fun addBubble(kind: Int, msg: String, type: Boolean) {
+                  val color = when (kind) { 1 -> CYAN; 2 -> GOLD; else -> DIM }
+                  val label = when (kind) { 1 -> "JARVIS"; 2 -> "YOU"; else -> "SYSTEM" }
+                  val row = LinearLayout(this).apply {
+                      orientation = LinearLayout.HORIZONTAL
+                      background = box(0xCC0A2838.toInt(), withAlpha(color, .3f))
+                  }
+                  val stripe = View(this).apply { setBackgroundColor(color) }
+                  val body = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(dpi(10), dpi(5), dpi(12), dpi(8))
+                  }
+                  body.addView(TextView(this).apply {
+                      this.text = label + " · " + SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date())
+                      textSize = 9f
+                      letterSpacing = .22f
+                      setTextColor(color)
+                  })
+                  val tx = TextView(this).apply {
+                      textSize = 16f
+                      setTextColor(if (kind == 0) DIM else INK)
+                  }
+                  body.addView(tx)
+                  if (kind == 1) lastJarvisTv = tx
+                  row.setOnLongClickListener {
+                      val cm = getSystemService(ClipboardManager::class.java)
+                      cm.setPrimaryClip(ClipData.newPlainText("Jarvis", tx.text))
+                      Toast.makeText(this, "Copied", Toast.LENGTH_SHORT).show()
+                      true
+                  }
+                  if (kind == 2) {
+                      row.addView(body, LinearLayout.LayoutParams(-2, -2))
+                      row.addView(stripe, LinearLayout.LayoutParams(dpi(3), -1))
+                  } else {
+                      row.addView(stripe, LinearLayout.LayoutParams(dpi(3), -1))
+                      row.addView(body, LinearLayout.LayoutParams(-2, -2))
+                  }
+                  chat.addView(row, LinearLayout.LayoutParams(-2, -2).apply {
+                      topMargin = dpi(8)
+                      gravity = if (kind == 2) Gravity.END else Gravity.START
+                  })
+                  if (!type || msg.length > 500) {
+                      tx.text = msg
+                      toBottom()
+                  } else {
+                      typeOut(tx, msg)
+                  }
+              }
+
+              private fun typeOut(tv: TextView, full: String) {
+                  var i = 0
+                  val step = max(1, (full.length + 89) / 90)
+                  val r = object : Runnable {
+                      override fun run() {
+                          i = min(full.length, i + step)
+                          tv.text = full.substring(0, i)
+                          toBottom()
+                          if (i < full.length) ui.postDelayed(this, 22)
+                      }
+                  }
+                  r.run()
+              }
+
+              private fun toBottom() {
+                  scroll.post { scroll.fullScroll(View.FOCUS_DOWN) }
+              }
+
+              // ---------- actions ----------
+
+              private fun toggle() {
+                  if (JarvisBus.running) stopService(Intent(this, JarvisService::class.java)) else start()
+              }
+
+              private fun start() {
+                  if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                      requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.POST_NOTIFICATIONS), 1)
+                  } else {
+                      startForegroundService(Intent(this, JarvisService::class.java))
+                  }
+              }
+
+              override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+                  super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+                  if (grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
+                      startForegroundService(Intent(this, JarvisService::class.java))
+                  } else {
+                      Toast.makeText(this, "Jarvis needs the microphone to hear you.", Toast.LENGTH_LONG).show()
+                  }
+              }
+
+              private fun overlay() {
+                  if (Settings.canDrawOverlays(this)) {
+                      Toast.makeText(this, "Already allowed.", Toast.LENGTH_SHORT).show()
+                  } else {
+                      startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
+                  }
+              }
+
+              private fun askFishKey() {
+                  val box = EditText(this).apply {
+                      inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+                      hint = "Fish Audio API key (empty turns it off)"
+                  }
+                  AlertDialog.Builder(this)
+                      .setTitle("Fish Audio key")
+                      .setView(box)
+                      .setPositiveButton("Save") { _, _ ->
+                          val k = box.text.toString().trim()
+                          val e = getSharedPreferences("jarvis", Context.MODE_PRIVATE).edit()
+                          if (k.isEmpty()) e.remove("key_fish") else e.putString("key_fish", k)
+                          e.apply()
+                          Toast.makeText(this, if (k.isEmpty()) "Fish voice off. Restart Jarvis." else "Saved. Restart Jarvis to use it.", Toast.LENGTH_LONG).show()
+                      }
+                      .setNegativeButton("Cancel", null)
+                      .show()
+              }
+
+              private fun askVoiceId() {
+                  val p = getSharedPreferences("jarvis", Context.MODE_PRIVATE)
+                  val box = EditText(this).apply {
+                      setText(p.getString("fish_voice", JarvisService.DEFAULT_FISH))
+                  }
+                  AlertDialog.Builder(this)
+                      .setTitle("Voice model id")
+                      .setView(box)
+                      .setPositiveButton("Save") { _, _ ->
+                          val v = box.text.toString().trim().ifEmpty { JarvisService.DEFAULT_FISH }
+                          p.edit().putString("fish_voice", v).apply()
+                          Toast.makeText(this, "Voice model saved.", Toast.LENGTH_SHORT).show()
+                      }
+                      .setNegativeButton("Cancel", null)
+                      .show()
+              }
+
+              private fun sendCommand(cmd: String) {
+                  val send = JarvisBus.command
+                  if (send == null) addBubble(0, "Tap the reactor to start Jarvis first.", false) else send(cmd)
+              }
+
+              private fun choose(title: String, key: String, names: Array<String>, ids: Array<String>) {
+                  AlertDialog.Builder(this)
+                      .setTitle(title)
+                      .setItems(names) { _, i ->
+                          getSharedPreferences("jarvis", Context.MODE_PRIVATE).edit().putString(key, ids[i]).apply()
+                          Toast.makeText(this, names[i], Toast.LENGTH_SHORT).show()
+                      }
+                      .show()
+              }
+
+              private fun chooseHearing() = choose(
+                  "How should Jarvis listen?", "hear",
+                  arrayOf("Fast: acts as soon as you pause", "Accurate: waits for a clean finish"),
+                  arrayOf("fast", "accurate")
+              )
+
+              private fun chooseWeb() = choose(
+                  "Web search", "web",
+                  arrayOf("Auto: only for news, weather, prices", "Always", "Off: fastest"),
+                  arrayOf("auto", "always", "off")
+              )
+
+              private fun chooseBrain() {
+                  val names = arrayOf("ChatGPT (OpenAI)", "Groq", "Claude")
+                  val ids = arrayOf("openai", "groq", "claude")
+                  AlertDialog.Builder(this)
+                      .setTitle("Who answers your questions?")
+                      .setItems(names) { _, i ->
+                          getSharedPreferences("jarvis", Context.MODE_PRIVATE).edit().putString("provider", ids[i]).apply()
+                          Toast.makeText(this, "Brain set to ${names[i]}.", Toast.LENGTH_SHORT).show()
+                      }
+                      .show()
+              }
+
+              private fun askKey() {
+                  val box = EditText(this).apply {
+                      inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+                      hint = "sk-... or gsk_... or sk-ant-..."
+                  }
+                  AlertDialog.Builder(this)
+                      .setTitle("API key (ChatGPT, Groq or Claude)")
+                      .setView(box)
+                      .setPositiveButton("Save") { _, _ ->
+                          val k = box.text.toString().trim()
+                          val slot = when {
+                              k.startsWith("sk-ant") -> "claude"
+                              k.startsWith("gsk_") -> "groq"
+                              k.startsWith("sk-") -> "openai"
+                              else -> ""
+                          }
+                          val p = getSharedPreferences("jarvis", Context.MODE_PRIVATE)
+                          if (slot.isEmpty()) {
+                              Toast.makeText(this, "That doesn’t look like an OpenAI, Groq or Claude key.", Toast.LENGTH_LONG).show()
+                          } else {
+                              val current = p.getString("provider", "openai") ?: "openai"
+                              val e = p.edit().putString("key_$slot", k)
+                              if ((p.getString("key_$current", "") ?: "").isEmpty()) e.putString("provider", slot)
+                              e.apply()
+                              Toast.makeText(this, "Saved as your $slot key.", Toast.LENGTH_SHORT).show()
+                          }
+                      }
+                      .setNegativeButton("Cancel", null)
+                      .show()
+              }
+          }
+          JARVIS_EOF_5
+          mkdir -p app/src/main/java/com/jarvis/assistant
+          cat > app/src/main/java/com/jarvis/assistant/JarvisService.kt << 'JARVIS_EOF_6'
+          package com.jarvis.assistant
+
+          import android.app.Notification
+          import android.app.NotificationChannel
+          import android.app.NotificationManager
+          import android.app.PendingIntent
+          import android.app.Service
+          import android.content.Context
+          import android.content.Intent
+          import android.content.pm.PackageManager
+          import android.content.pm.ResolveInfo
+          import android.content.pm.ServiceInfo
+          import android.media.AudioManager
+          import android.media.MediaPlayer
+          import android.media.ToneGenerator
+          import android.net.Uri
+          import android.os.Build
+          import android.os.Bundle
+          import android.provider.Settings
+          import android.os.Handler
+          import android.os.IBinder
+          import android.os.Looper
+          import android.os.PowerManager
+          import android.os.SystemClock
+          import android.provider.AlarmClock
+          import android.provider.CalendarContract
+          import android.speech.RecognitionListener
+          import android.speech.RecognizerIntent
+          import android.speech.SpeechRecognizer
+          import android.speech.tts.TextToSpeech
+          import android.speech.tts.UtteranceProgressListener
+          import android.speech.tts.Voice
+          import org.json.JSONArray
+          import org.json.JSONObject
+          import java.io.File
+          import java.net.HttpURLConnection
+          import java.net.URL
+          import java.text.SimpleDateFormat
+          import java.util.Calendar
+          import java.util.Date
+          import java.util.Locale
+          import kotlin.math.max
+          import kotlin.math.min
+
+          /** Lets the activity show what the service says and hears. */
+          object JarvisBus {
+              val buffer = ArrayList<String>()
+              var sink: ((String) -> Unit)? = null
+              var appendSink: ((String) -> Unit)? = null
+              var heardSink: ((String) -> Unit)? = null
+              var stateSink: ((String) -> Unit)? = null
+              var command: ((String) -> Unit)? = null
+              var interrupt: (() -> Unit)? = null
+              var running = false
+              var state = "idle"
+              var level = 0f
+              var lastReplyMs = 0L
+              fun post(line: String) {
+                  buffer.add(line)
+                  if (buffer.size > 60) buffer.removeAt(0)
+                  sink?.invoke(line)
+              }
+              fun append(text: String) {
+                  if (buffer.isNotEmpty()) buffer[buffer.size - 1] = buffer[buffer.size - 1] + " " + text
+                  appendSink?.invoke(text)
+              }
+              fun heard(text: String) {
+                  heardSink?.invoke(text)
+              }
+              fun changeState(s: String) {
+                  state = s
+                  stateSink?.invoke(s)
+              }
+          }
+
+          class JarvisService : Service(), TextToSpeech.OnInitListener {
+
+              companion object {
+                  const val ACTION_STOP = "com.jarvis.assistant.STOP"
+                  const val CH = "jarvis"
+                  const val CH2 = "jarvis_actions"
+                  const val DEFAULT_FISH = "14129c3e320149449d6bada6862f7338"
+              }
+
+              private val main = Handler(Looper.getMainLooper())
+              private var rec: SpeechRecognizer? = null
+              private var tts: TextToSpeech? = null
+              private var ttsReady = false
+              private var speaking = false
+              private var listening = false
+              private var busy = false
+              private var running = false
+              private var awakeUntil = 0L
+              private var player: MediaPlayer? = null
+              private var speechToken = 0
+              private var askToken = 0
+              private var segId = 0
+              private var fishOff = false
+              private var playing = false
+              private var streamDone = true
+              private var streamStarted = false
+              private var cmdAt = 0L
+              private var lastEvent = 0L
+              private var earlyFired = false
+              private var partialText = ""
+              private var useOnDevice = true
+              private var recMode = ""
+              private var curTimeout: Runnable? = null
+              private val segs = java.util.ArrayDeque<Seg>()
+              private val unavailable = Regex("does not exist|do not have access|decommission|not found|model_not_found", RegexOption.IGNORE_CASE)
+              private val sentenceEnd = Regex("[.!?…]+[\"”’)]*\\s")
+              private var wl: PowerManager.WakeLock? = null
+              private val history = JSONArray()
+              private val wake = Regex("^(?:hey |ok |okay |hi |yo )?(jarvis|jarvas|jarvus|jervis|garvis|travis|jarviz|jarves|jarvice|harvis|darvis|jar vis|char vis|java is)\\b[\\s,.!?]*(.*)$", RegexOption.IGNORE_CASE)
+              private val prefs by lazy { getSharedPreferences("jarvis", Context.MODE_PRIVATE) }
+
+              override fun onBind(intent: Intent?): IBinder? = null
+
+              override fun onCreate() {
+                  super.onCreate()
+                  val nm = getSystemService(NotificationManager::class.java)
+                  nm.createNotificationChannel(NotificationChannel(CH, "Jarvis listening", NotificationManager.IMPORTANCE_LOW))
+                  nm.createNotificationChannel(NotificationChannel(CH2, "Jarvis actions", NotificationManager.IMPORTANCE_HIGH))
+                  val pm = getSystemService(PowerManager::class.java)
+                  wl = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "jarvis:listen").also { it.acquire() }
+                  tts = TextToSpeech(this, this)
+                  JarvisBus.command = { t -> main.post { if (running) runCommand(t) } }
+                  JarvisBus.interrupt = { main.post { interruptSpeech() } }
+              }
+
+              override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+                  if (intent?.action == ACTION_STOP) {
+                      stopSelf()
+                      return START_NOT_STICKY
+                  }
+                  if (!running) {
+                      running = true
+                      startForeground(1, buildNotification(), ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
+                      log("Starting up…")
+                      JarvisBus.running = true
+                      JarvisBus.changeState("listening")
+                      if (ttsReady) listen()
+                      lastEvent = SystemClock.elapsedRealtime()
+                      main.postDelayed(watchdog, 3000)
+                  }
+                  return START_STICKY
+              }
+
+              override fun onDestroy() {
+                  running = false
+                  JarvisBus.running = false
+                  speechToken++
+                  askToken++
+                  player?.release()
+                  player = null
+                  JarvisBus.command = null
+                  JarvisBus.interrupt = null
+                  JarvisBus.changeState("idle")
+                  main.removeCallbacksAndMessages(null)
+                  rec?.destroy()
+                  tts?.shutdown()
+                  wl?.let { if (it.isHeld) it.release() }
+                  log("Jarvis stopped.")
+                  super.onDestroy()
+              }
+
+              private fun buildNotification(): Notification {
+                  val stop = PendingIntent.getService(this, 0, Intent(this, JarvisService::class.java).setAction(ACTION_STOP), PendingIntent.FLAG_IMMUTABLE)
+                  val open = PendingIntent.getActivity(this, 1, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
+                  return Notification.Builder(this, CH)
+                      .setContentTitle("Jarvis is listening")
+                      .setContentText("Say “Jarvis”, then your command")
+                      .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+                      .setContentIntent(open)
+                      .setOngoing(true)
+                      .addAction(Notification.Action.Builder(0, "Stop", stop).build())
+                      .build()
+              }
+
+              private fun log(line: String) = JarvisBus.post(line)
+
+              // ---------- speech out ----------
+
+              override fun onInit(status: Int) {
+                  val t = tts ?: return
+                  if (status != TextToSpeech.SUCCESS) {
+                      log("Text to speech failed to start.")
+                      if (running) listen()
+                      return
+                  }
+                  t.language = Locale.UK
+                  t.setPitch(0.75f)
+                  t.setSpeechRate(1.0f)
+                  applyVoice()
+                  t.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                      override fun onStart(utteranceId: String?) {}
+                      override fun onDone(utteranceId: String?) { val id = idOf(utteranceId); main.post { segDone(id) } }
+                      override fun onError(utteranceId: String?) { val id = idOf(utteranceId); main.post { segDone(id) } }
+                  })
+                  ttsReady = true
+                  say("Jarvis online, boss. Say my name, then your command.")
+              }
+
+              // Android doesn't label voice gender, so these are Google voice ids known to sound male.
+              private val maleVoices = listOf("en-gb-x-gbb", "en-gb-x-gbd", "en-gb-x-rjs", "en-us-x-iom", "en-us-x-iol", "en-us-x-tpd", "en-au-x-aub", "en-au-x-aud")
+
+              private fun voices(): List<Voice> {
+                  val all = tts?.voices?.filter { it.locale.language == "en" }?.sortedBy { it.name } ?: emptyList()
+                  val local = all.filter { !it.isNetworkConnectionRequired }
+                  return if (local.isNotEmpty()) local else all
+              }
+
+              private fun isMale(v: Voice): Boolean {
+                  val n = v.name.lowercase()
+                  return maleVoices.any { n.contains(it) } || (n.contains("male") && !n.contains("female"))
+              }
+
+              private fun applyVoice() {
+                  val v = voices()
+                  if (v.isEmpty()) return
+                  val saved = prefs.getString("voice_name", "") ?: ""
+                  val pick = v.firstOrNull { it.name == saved }
+                      ?: maleVoices.firstNotNullOfOrNull { id -> v.firstOrNull { it.name.lowercase().contains(id) } }
+                      ?: v.firstOrNull { isMale(it) }
+                      ?: v[0]
+                  tts?.voice = pick
+              }
+
+              private class Seg(val text: String) {
+                  @Volatile var file: File? = null
+                  @Volatile var state = 0 // 0 preparing, 1 ready, 2 failed
+              }
+
+              private fun fishKey(): String = if (fishOff) "" else (prefs.getString("key_fish", "") ?: "")
+
+              private fun idOf(utteranceId: String?): Int = utteranceId?.removePrefix("u")?.toIntOrNull() ?: -1
+
+              /** Speaks one short reply. Long streamed replies use beginSpeech, enqueue and endSpeech directly. */
+              private fun say(text: String) {
+                  log("Jarvis: $text")
+                  if (fishKey().isBlank() && (!ttsReady || tts == null)) {
+                      busy = false
+                      listen()
+                      return
+                  }
+                  beginSpeech()
+                  enqueue(text)
+                  endSpeech()
+              }
+
+              private fun beginSpeech() {
+                  speechToken++
+                  stopAudio()
+                  segs.clear()
+                  playing = false
+                  streamDone = false
+                  speaking = true
+                  listening = false
+                  busy = true
+                  main.removeCallbacks(partialRun)
+                  JarvisBus.heard("")
+                  JarvisBus.changeState("speaking")
+                  rec?.cancel()
+                  if (cmdAt != 0L) {
+                      JarvisBus.lastReplyMs = SystemClock.elapsedRealtime() - cmdAt
+                      cmdAt = 0L
+                  }
+              }
+
+              private fun endSpeech() {
+                  streamDone = true
+                  pump()
+              }
+
+              private fun stopAudio() {
+                  curTimeout?.let { main.removeCallbacks(it) }
+                  curTimeout = null
+                  player?.release()
+                  player = null
+                  tts?.stop()
+              }
+
+              /** Tap on the reactor while Jarvis talks: stop talking and go back to listening. */
+              private fun interruptSpeech() {
+                  askToken++
+                  speechToken++
+                  stopAudio()
+                  segs.clear()
+                  playing = false
+                  streamDone = true
+                  speaking = false
+                  if (history.length() > 0 && history.getJSONObject(history.length() - 1).optString("role") == "user") {
+                      history.remove(history.length() - 1)
+                  }
+                  afterSpeech()
+              }
+
+              /** Queues a sentence. With a Fish voice it is synthesized right away in the background. */
+              private fun enqueue(text: String) {
+                  val seg = Seg(text)
+                  val key = fishKey()
+                  if (key.isBlank()) seg.state = 1
+                  segs.addLast(seg)
+                  if (key.isBlank()) {
+                      pump()
+                      return
+                  }
+                  val token = speechToken
+                  Thread {
+                      var err = ""
+                      try {
+                          seg.file = fishSynth(key, text)
+                          seg.state = 1
+                      } catch (e: Exception) {
+                          err = e.message ?: "unknown error"
+                          seg.state = 2
+                      }
+                      main.post {
+                          if (token == speechToken) {
+                              if (seg.state == 2) {
+                                  fishOff = true
+                                  log("Fish voice unavailable ($err). Using the phone voice.")
+                              }
+                              pump()
+                          } else {
+                              seg.file?.delete()
+                          }
+                      }
+                  }.start()
+              }
+
+              /** Plays queued sentences one after another; when the queue is empty and the reply is complete, goes back to listening. */
+              private fun pump() {
+                  if (playing) return
+                  val head = segs.peekFirst()
+                  if (head == null) {
+                      if (streamDone && speaking) {
+                          speaking = false
+                          afterSpeech()
+                      }
+                      return
+                  }
+                  if (head.state == 0) return
+                  segs.pollFirst()
+                  playing = true
+                  val id = ++segId
+                  val f = head.file
+                  if (head.state == 1 && f != null) playFile(f, id, head.text) else localSpeak(head.text, id)
+              }
+
+              private fun armTimeout(id: Int, ms: Long) {
+                  curTimeout?.let { main.removeCallbacks(it) }
+                  val r = Runnable {
+                      if (id == segId && playing) {
+                          stopAudio()
+                          segDone(id)
+                      }
+                  }
+                  curTimeout = r
+                  main.postDelayed(r, ms)
+              }
+
+              private fun segDone(id: Int) {
+                  if (id != segId || !playing) return
+                  curTimeout?.let { main.removeCallbacks(it) }
+                  curTimeout = null
+                  playing = false
+                  pump()
+              }
+
+              private fun localSpeak(text: String, id: Int) {
+                  val t = tts
+                  if (!ttsReady || t == null) {
+                      segDone(id)
+                      return
+                  }
+                  armTimeout(id, 3000L + text.length * 100L)
+                  t.speak(text, TextToSpeech.QUEUE_FLUSH, null, "u$id")
+              }
+
+              /** Asks Fish Audio to speak the text in the chosen voice model and saves the mp3. */
+              private fun fishSynth(key: String, text: String): File {
+                  val voice = prefs.getString("fish_voice", DEFAULT_FISH) ?: DEFAULT_FISH
+                  var last = ""
+                  for (model in listOf("s2.1-pro", "s2-pro", "s2.1-pro-free")) {
+                      val c = URL("https://api.fish.audio/v1/tts").openConnection() as HttpURLConnection
+                      c.requestMethod = "POST"
+                      c.connectTimeout = 15000
+                      c.readTimeout = 60000
+                      c.doOutput = true
+                      c.setRequestProperty("Authorization", "Bearer $key")
+                      c.setRequestProperty("Content-Type", "application/json")
+                      c.setRequestProperty("model", model)
+                      val body = JSONObject().put("text", text).put("reference_id", voice).put("format", "mp3")
+                      c.outputStream.use { it.write(body.toString().toByteArray()) }
+                      val code = c.responseCode
+                      if (code in 200..299) {
+                          val f = File(cacheDir, "jarvis_tts_" + System.nanoTime() + ".mp3")
+                          c.inputStream.use { input -> f.outputStream().use { out -> input.copyTo(out) } }
+                          return f
+                      }
+                      last = "HTTP $code " + (c.errorStream?.bufferedReader()?.use { it.readText() }?.take(160) ?: "")
+                      if (code == 401) throw Exception("the Fish key was rejected")
+                  }
+                  throw Exception(last)
+              }
+
+              private fun playFile(f: File, id: Int, text: String) {
+                  try {
+                      val mp = MediaPlayer()
+                      player = mp
+                      mp.setDataSource(f.absolutePath)
+                      mp.setOnPreparedListener { it.start() }
+                      mp.setOnCompletionListener {
+                          it.release()
+                          if (player === it) player = null
+                          f.delete()
+                          segDone(id)
+                      }
+                      mp.setOnErrorListener { m, _, _ ->
+                          m.release()
+                          if (player === m) player = null
+                          f.delete()
+                          if (id == segId && playing) localSpeak(text, id)
+                          true
+                      }
+                      armTimeout(id, 20000L + text.length * 120L)
+                      mp.prepareAsync()
+                  } catch (e: Exception) {
+                      f.delete()
+                      localSpeak(text, id)
+                  }
+              }
+
+              private fun afterSpeech() {
+                  speaking = false
+                  busy = false
+                  awakeUntil = System.currentTimeMillis() + 8000
+                  JarvisBus.changeState("listening")
+                  listen()
+              }
+
+              // ---------- speech in ----------
+
+              private val partialRun = Runnable { fireEarly() }
+
+              /** Restarts the recognizer if it ever stalls or fails to restart. */
+              private val watchdog = object : Runnable {
+                  override fun run() {
+                      if (!running) return
+                      val idle = SystemClock.elapsedRealtime() - lastEvent
+                      if (listening && !speaking && !busy && idle > 10000) {
+                          rec?.destroy()
+                          rec = null
+                          listening = false
+                          listen()
+                      } else if (!listening && !speaking && !busy && idle > 6000) {
+                          listen()
+                      }
+                      main.postDelayed(this, 3000)
+                  }
+              }
+
+              private val listener = object : RecognitionListener {
+                  override fun onReadyForSpeech(params: Bundle?) { lastEvent = SystemClock.elapsedRealtime() }
+                  override fun onBeginningOfSpeech() {
+                      lastEvent = SystemClock.elapsedRealtime()
+                      JarvisBus.changeState("hearing")
+                  }
+                  override fun onRmsChanged(rmsdB: Float) { JarvisBus.level = ((rmsdB + 2f) / 12f).coerceIn(0f, 1f) }
+                  override fun onBufferReceived(buffer: ByteArray?) {}
+                  override fun onEndOfSpeech() { lastEvent = SystemClock.elapsedRealtime() }
+                  override fun onEvent(eventType: Int, params: Bundle?) {}
+
+                  override fun onPartialResults(partialResults: Bundle?) {
+                      lastEvent = SystemClock.elapsedRealtime()
+                      val p = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()?.trim() ?: return
+                      if (p.isEmpty()) return
+                      partialText = p
+                      JarvisBus.heard(p)
+                      main.removeCallbacks(partialRun)
+                      if (prefs.getString("hear", "fast") == "fast") {
+                          val m = wake.find(p)
+                          val words = m?.groupValues?.get(2)?.trim()?.split(" ")?.size ?: 0
+                          val awake = System.currentTimeMillis() < awakeUntil
+                          if ((m != null && words >= 2) || (m == null && awake && p.split(" ").size >= 2)) {
+                              main.postDelayed(partialRun, 700)
+                          }
+                      }
+                  }
+
+                  override fun onResults(results: Bundle?) {
+                      lastEvent = SystemClock.elapsedRealtime()
+                      main.removeCallbacks(partialRun)
+                      listening = false
+                      JarvisBus.heard("")
+                      if (earlyFired) {
+                          earlyFired = false
+                          return
+                      }
+                      val list = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                      if (list != null && list.isNotEmpty()) heard(list)
+                      if (!speaking && !busy) listen()
+                  }
+
+                  override fun onError(error: Int) {
+                      lastEvent = SystemClock.elapsedRealtime()
+                      main.removeCallbacks(partialRun)
+                      listening = false
+                      JarvisBus.heard("")
+                      if (earlyFired) {
+                          earlyFired = false
+                          return
+                      }
+                      if (error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS) {
+                          log("Microphone permission is missing. Open the app and tap Start again.")
+                          stopSelf()
+                          return
+                      }
+                      if (error in 11..14 && recMode == "device") {
+                          useOnDevice = false
+                          rec?.destroy()
+                          rec = null
+                      }
+                      if (error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY) rec?.cancel()
+                      val wait = if (error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY) 700L else 120L
+                      main.postDelayed({ if (!busy && !speaking) listen() }, wait)
+                  }
+              }
+
+              /** Fast mode acts as soon as you pause, using the phone's offline recognizer when it has one. */
+              private fun desiredMode(): String {
+                  val fast = prefs.getString("hear", "fast") == "fast"
+                  val device = fast && useOnDevice && Build.VERSION.SDK_INT >= 33 && SpeechRecognizer.isOnDeviceRecognitionAvailable(this)
+                  return if (device) "device" else "standard"
+              }
+
+              private fun listen() {
+                  if (!running || speaking || listening) return
+                  if (!SpeechRecognizer.isRecognitionAvailable(this)) {
+                      log("Speech recognition isn’t available on this phone.")
+                      return
+                  }
+                  val want = desiredMode()
+                  if (rec != null && recMode != want) {
+                      rec?.destroy()
+                      rec = null
+                  }
+                  val r = rec ?: (if (want == "device") SpeechRecognizer.createOnDeviceSpeechRecognizer(this) else SpeechRecognizer.createSpeechRecognizer(this)).also {
+                      it.setRecognitionListener(listener)
+                      rec = it
+                      recMode = want
+                  }
+                  val fast = prefs.getString("hear", "fast") == "fast"
+                  val i = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
+                      .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                      .putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, packageName)
+                      .putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 5)
+                      .putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+                      .putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, fast)
+                      .putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.getDefault().toLanguageTag())
+                      .putStringArrayListExtra(RecognizerIntent.EXTRA_BIASING_STRINGS, biasList())
+                      .putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, if (fast) 900L else 1500L)
+                      .putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, if (fast) 700L else 1200L)
+                  listening = true
+                  earlyFired = false
+                  partialText = ""
+                  lastEvent = SystemClock.elapsedRealtime()
+                  if (!busy) JarvisBus.changeState("listening")
+                  r.startListening(i)
+              }
+
+              /** Fast mode: when the words have stopped changing for a moment, run the command without waiting for the final result. */
+              private fun fireEarly() {
+                  if (!listening || speaking || busy) return
+                  val p = partialText
+                  if (p.isBlank()) return
+                  earlyFired = true
+                  listening = false
+                  JarvisBus.heard("")
+                  rec?.cancel()
+                  heard(listOf(p))
+                  if (!speaking && !busy) listen()
+              }
+
+              private fun stripWake(a: String): String = wake.find(a.trim())?.groupValues?.get(2)?.trim() ?: a.trim()
+
+              /** Looks through every hypothesis the recognizer offers. Acts only when one starts with "Jarvis", or within 8 seconds of Jarvis speaking. */
+              private fun heard(alts: List<String>) {
+                  val hits = alts.mapNotNull { a -> wake.find(a.trim())?.let { a to it.groupValues[2].trim() } }
+                  val withCmd = hits.firstOrNull { it.second.isNotEmpty() }
+                  if (withCmd != null) {
+                      val others = alts.map { stripWake(it) }.filter { it.isNotEmpty() && it != withCmd.second }.distinct()
+                      runCommand(withCmd.second, others)
+                  } else if (hits.isNotEmpty()) {
+                      busy = true
+                      say("Yes, boss?")
+                  } else if (System.currentTimeMillis() < awakeUntil && alts.isNotEmpty()) {
+                      runCommand(alts[0].trim(), alts.drop(1).map { it.trim() })
+                  }
+              }
+
+              private fun ack() {
+                  try {
+                      val tg = ToneGenerator(AudioManager.STREAM_MUSIC, 55)
+                      tg.startTone(ToneGenerator.TONE_PROP_ACK, 120)
+                      main.postDelayed({ tg.release() }, 400)
+                  } catch (e: Exception) {
+                  }
+              }
+
+              private fun runCommand(cmd: String, alts: List<String> = emptyList()) {
+                  busy = true
+                  cmdAt = SystemClock.elapsedRealtime()
+                  ack()
+                  log("You: $cmd")
+                  handle(cmd, alts)
+              }
+
+              // ---------- launching ----------
+
+              private fun launchIntent(i: Intent, label: String) {
+                  i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                  try {
+                      startActivity(i)
+                  } catch (e: Exception) {
+                      log("Couldn’t launch: ${e.message}")
+                  }
+                  val pi = PendingIntent.getActivity(this, label.hashCode(), i, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+                  val n = Notification.Builder(this, CH2)
+                      .setContentTitle(label)
+                      .setContentText("Tap here if it didn’t open")
+                      .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+                      .setContentIntent(pi)
+                      .setAutoCancel(true)
+                      .setTimeoutAfter(8000)
+                      .build()
+                  getSystemService(NotificationManager::class.java).notify(2, n)
+              }
+
+              // ---------- commands ----------
+
+              private fun handle(raw: String, alts: List<String> = emptyList()) {
+                  val s = normalize(raw)
+
+                  Regex("^remember(?: that)?\\s+(.+)$").find(s)?.let {
+                      val fact = raw.replace(Regex("^\\s*remember( that)?\\s+", RegexOption.IGNORE_CASE), "").trim()
+                      prefs.edit().putString("facts", ((prefs.getString("facts", "") ?: "") + "\n" + fact).trim()).apply()
+                      say("Noted, boss. I’ll remember that.")
+                      return
+                  }
+                  if (Regex("what do you (?:remember|know) about me|what do you remember").containsMatchIn(s)) {
+                      val f = (prefs.getString("facts", "") ?: "").split("\n").filter { it.isNotBlank() }
+                      say(if (f.isEmpty()) "I don’t have anything saved about you yet, boss." else "Here is what I know: " + f.joinToString(". "))
+                      return
+                  }
+                  if (Regex("^forget (?:everything|all)").containsMatchIn(s)) {
+                      prefs.edit().remove("facts").apply()
+                      say("Done. I’ve forgotten what you told me.")
+                      return
+                  }
+                  if (Regex("^(?:new conversation|start over|new chat|clear (?:the )?conversation)$").containsMatchIn(s)) {
+                      while (history.length() > 0) history.remove(0)
+                      say("Fresh start, boss.")
+                      return
+                  }
+                  if (Regex("(?<!fe)male voice|deeper voice").containsMatchIn(s)) {
+                      prefs.edit().remove("voice_name").apply()
+                      applyVoice()
+                      say("Switched to the deepest male voice I have, boss.")
+                      return
+                  }
+                  if (s == "change voice" || s == "next voice") {
+                      val v = voices()
+                      if (v.isEmpty()) {
+                          say("No other voices are installed on this phone.")
+                      } else {
+                          val cur = tts?.voice?.name
+                          val i = (v.indexOfFirst { it.name == cur } + 1) % v.size
+                          prefs.edit().putString("voice_name", v[i].name).apply()
+                          tts?.voice = v[i]
+                          say("Voice ${i + 1} of ${v.size}. How do I sound, boss?")
+                      }
+                      return
+                  }
+                  if (Regex("^(?:stop listening|go to sleep|goodbye|shut down)").containsMatchIn(s)) {
+                      say("Going quiet, boss. Tap Start when you need me.")
+                      main.postDelayed({ stopSelf() }, 3500)
+                      return
+                  }
+
+                  if (device(s)) return
+
+                  openRe.find(s)?.let { m ->
+                      val pm = packageManager
+                      val apps = pm.queryIntentActivities(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER), 0)
+                      val names = (listOf(m.groupValues[1]) + alts.mapNotNull { a -> openRe.find(normalize(a))?.groupValues?.get(1) })
+                          .map { it.removePrefix("the ").removeSuffix(" app").trim() }
+                          .filter { it.isNotEmpty() }
+                          .distinct()
+                      var hit: ResolveInfo? = null
+                      for (n in names) {
+                          hit = findApp(n, apps, pm)
+                          if (hit != null) break
+                      }
+                      val found = hit
+                      val launch = found?.let { pm.getLaunchIntentForPackage(it.activityInfo.packageName) }
+                      if (found != null && launch != null) {
+                          val nice = found.loadLabel(pm).toString()
+                          say("Opening $nice.")
+                          launchIntent(launch, "Open $nice")
+                      } else {
+                          say("I can’t find an app called ${names.firstOrNull() ?: "that"} on this phone.")
+                      }
+                      return
+                  }
+
+                  Regex("(\\d+)\\s*(second|sec|minute|min|hour|hr)").find(s)?.takeIf { s.contains("timer") }?.let { m ->
+                      val n = m.groupValues[1].toInt()
+                      val secs = n * when (m.groupValues[2][0]) { 'h' -> 3600; 'm' -> 60; else -> 1 }
+                      val i = Intent(AlarmClock.ACTION_SET_TIMER)
+                          .putExtra(AlarmClock.EXTRA_LENGTH, secs)
+                          .putExtra(AlarmClock.EXTRA_MESSAGE, "Jarvis timer")
+                          .putExtra(AlarmClock.EXTRA_SKIP_UI, true)
+                      say("Timer set for $n ${m.groupValues[2]}${if (n > 1) "s" else ""}.")
+                      launchIntent(i, "Jarvis timer")
+                      return
+                  }
+
+                  if (s.contains("alarm") || s.contains("wake me")) {
+                      val t = parseTime(s)
+                      if (t == null) {
+                          say("What time should I set it for, boss?")
+                          return
+                      }
+                      val i = Intent(AlarmClock.ACTION_SET_ALARM)
+                          .putExtra(AlarmClock.EXTRA_HOUR, t.first)
+                          .putExtra(AlarmClock.EXTRA_MINUTES, t.second)
+                          .putExtra(AlarmClock.EXTRA_MESSAGE, "Jarvis alarm")
+                          .putExtra(AlarmClock.EXTRA_SKIP_UI, true)
+                      say("Alarm set for ${"%d:%02d".format(t.first, t.second)}.")
+                      launchIntent(i, "Jarvis alarm")
+                      return
+                  }
+
+                  if (Regex("^(schedule|add|book|plan|put)\\b").containsMatchIn(s) ||
+                      (Regex("meeting|appointment|event").containsMatchIn(s) && parseTime(s) != null)) {
+                      val t = parseTime(s)
+                      if (t == null) {
+                          say("What time should I schedule it, boss?")
+                          return
+                      }
+                      val start = whenCal(t.first, t.second, s)
+                      var title = s.replace(t.third, " ")
+                          .replace(Regex("\\b(schedule|add|book|plan|put|an?|the|event|on|at|for|my|calendar|to|in|today|tomorrow|monday|tuesday|wednesday|thursday|friday|saturday|sunday)\\b"), " ")
+                          .replace(Regex("\\s+"), " ").trim().ifEmpty { "Event" }
+                      title = title.replaceFirstChar { it.uppercase() }
+                      val i = Intent(Intent.ACTION_INSERT, CalendarContract.Events.CONTENT_URI)
+                          .putExtra(CalendarContract.Events.TITLE, title)
+                          .putExtra(CalendarContract.EXTRA_EVENT_BEGIN_TIME, start.timeInMillis)
+                          .putExtra(CalendarContract.EXTRA_EVENT_END_TIME, start.timeInMillis + 3600000)
+                      say("Opening your calendar with $title. Tap save to confirm.")
+                      launchIntent(i, "Add $title to calendar")
+                      return
+                  }
+
+                  if (Regex("what(?:s| is)? the time|what time").containsMatchIn(s)) {
+                      say("It is ${SimpleDateFormat("h:mm a", Locale.getDefault()).format(Date())}, boss.")
+                      return
+                  }
+
+                  ask(raw)
+              }
+
+              private fun parseTime(s: String): Triple<Int, Int, String>? {
+                  val m = Regex("(\\d{1,2})(?::(\\d{2}))?\\s*([ap])\\.?m\\.?").find(s)
+                      ?: Regex("\\b(\\d{1,2}):(\\d{2})()").find(s)
+                      ?: Regex("\\bat\\s+(\\d{1,2})()()").find(s)
+                      ?: return null
+                  var h = m.groupValues[1].toInt()
+                  val mi = m.groupValues[2].toIntOrNull() ?: 0
+                  val ap = m.groupValues[3]
+                  if (ap == "p" && h < 12) h += 12
+                  if (ap == "a" && h == 12) h = 0
+                  if (h > 23 || mi > 59) return null
+                  return Triple(h, mi, m.value)
+              }
+
+              private fun whenCal(h: Int, mi: Int, s: String): Calendar {
+                  val now = Calendar.getInstance()
+                  val c = Calendar.getInstance().apply {
+                      set(Calendar.SECOND, 0)
+                      set(Calendar.MILLISECOND, 0)
+                      set(Calendar.HOUR_OF_DAY, h)
+                      set(Calendar.MINUTE, mi)
+                  }
+                  val days = listOf("sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday")
+                  val idx = days.indexOfFirst { s.contains(it) }
+                  when {
+                      s.contains("tomorrow") -> c.add(Calendar.DAY_OF_YEAR, 1)
+                      idx >= 0 -> {
+                          var diff = (idx + 1 - now.get(Calendar.DAY_OF_WEEK) + 7) % 7
+                          if (diff == 0 && c.before(now)) diff = 7
+                          c.add(Calendar.DAY_OF_YEAR, diff)
+                      }
+                      c.before(now) -> c.add(Calendar.DAY_OF_YEAR, 1)
+                  }
+                  return c
+              }
+
+              // ---------- understanding what was said ----------
+
+              private val openRe = Regex("^(?:please )?(?:open|launch|start)\\s+(.+)$")
+
+              private val ones = mapOf("zero" to 0, "one" to 1, "two" to 2, "three" to 3, "four" to 4, "five" to 5, "six" to 6, "seven" to 7, "eight" to 8, "nine" to 9, "ten" to 10, "eleven" to 11, "twelve" to 12, "thirteen" to 13, "fourteen" to 14, "fifteen" to 15, "sixteen" to 16, "seventeen" to 17, "eighteen" to 18, "nineteen" to 19)
+              private val tensMap = mapOf("twenty" to 20, "thirty" to 30, "forty" to 40, "fifty" to 50, "sixty" to 60, "seventy" to 70, "eighty" to 80, "ninety" to 90)
+              private val aliases = mapOf("tick tock" to "tiktok", "tik tok" to "tiktok", "tic toc" to "tiktok", "you tube" to "youtube", "face book" to "facebook", "insta gram" to "instagram", "snap chat" to "snapchat", "whats app" to "whatsapp", "g mail" to "gmail", "gee mail" to "gmail", "spot a fy" to "spotify", "net flicks" to "netflix", "wifi" to "wi-fi")
+
+              /** Cleans up a transcript: spoken numbers become digits, "a m" becomes "am", common mishearings are fixed. */
+              private fun normalize(raw: String): String {
+                  var s = raw.lowercase()
+                      .replace(Regex("(\\d{1,2}) ?o'?clock"), "\$1:00")
+                      .replace(Regex("[.,!?']"), "")
+                      .replace(Regex("\\b([ap]) m\\b"), "\$1m")
+                      .replace(Regex("\\s+"), " ")
+                      .trim()
+                  for ((wrong, right) in aliases) s = s.replace(Regex("\\b" + Regex.escape(wrong) + "\\b"), right)
+                  val numeric = Regex("alarm|timer|brightness|volume|percent|wake me|schedule|remind|\\bat\\b|quarter|half past").containsMatchIn(s)
+                  if (numeric) {
+                      val parts = s.split(" ").filter { it.isNotEmpty() }
+                      val out = ArrayList<String>()
+                      var i = 0
+                      while (i < parts.size) {
+                          val w = parts[i]
+                          val t = tensMap[w]
+                          val o = ones[w]
+                          if (t != null) {
+                              val nx = ones[parts.getOrNull(i + 1) ?: ""]
+                              if (nx != null && nx in 1..9) {
+                                  out.add((t + nx).toString())
+                                  i += 2
+                                  continue
+                              }
+                              out.add(t.toString())
+                          } else if (o != null) {
+                              out.add(o.toString())
+                          } else {
+                              out.add(w)
+                          }
+                          i++
+                      }
+                      s = out.joinToString(" ")
+                      s = s.replace(Regex("half past (\\d{1,2})")) { it.groupValues[1] + ":30" }
+                          .replace(Regex("quarter past (\\d{1,2})")) { it.groupValues[1] + ":15" }
+                          .replace(Regex("quarter to (\\d{1,2})")) { (((it.groupValues[1].toInt() + 10) % 12) + 1).toString() + ":45" }
+                      if (Regex("alarm|wake me|schedule|remind|\\bat\\b").containsMatchIn(s)) {
+                          s = s.replace(Regex("\\b(\\d{1,2}) (\\d{2})\\b")) {
+                              val h = it.groupValues[1].toInt()
+                              val mi = it.groupValues[2].toInt()
+                              if (h in 1..12 && mi in 0..59) h.toString() + ":" + "%02d".format(mi) else it.value
+                          }
+                      }
+                  }
+                  return s
+              }
+
+              private fun lev(a: String, b: String): Int {
+                  val dp = IntArray(b.length + 1) { it }
+                  for (i in 1..a.length) {
+                      var prev = dp[0]
+                      dp[0] = i
+                      for (j in 1..b.length) {
+                          val tmp = dp[j]
+                          dp[j] = minOf(dp[j] + 1, dp[j - 1] + 1, prev + (if (a[i - 1] == b[j - 1]) 0 else 1))
+                          prev = tmp
+                      }
+                  }
+                  return dp[b.length]
+              }
+
+              /** Finds an installed app by name, tolerating spacing, partial names and small mishearings. */
+              private fun findApp(name: String, apps: List<ResolveInfo>, pm: PackageManager): ResolveInfo? {
+                  if (name.isBlank()) return null
+                  val flat = name.replace(" ", "")
+                  val label = { a: ResolveInfo -> a.loadLabel(pm).toString().lowercase() }
+                  return apps.firstOrNull { label(it) == name }
+                      ?: apps.firstOrNull { label(it).contains(name) }
+                      ?: apps.firstOrNull { label(it).replace(" ", "").contains(flat) }
+                      ?: apps.firstOrNull { label(it).length > 2 && name.contains(label(it)) }
+                      ?: apps.firstOrNull { it.activityInfo.packageName.contains(flat) }
+                      ?: apps.minByOrNull { lev(label(it).replace(" ", ""), flat) }
+                          ?.takeIf { lev(label(it).replace(" ", ""), flat) <= max(1, flat.length / 4) }
+              }
+
+              private var bias: ArrayList<String>? = null
+
+              /** Hints for the recognizer: the wake word, command words and the names of your apps. */
+              private fun biasList(): ArrayList<String> {
+                  bias?.let { return it }
+                  val pm = packageManager
+                  val labels = pm.queryIntentActivities(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER), 0)
+                      .map { it.loadLabel(pm).toString() }
+                      .filter { it.length in 3..24 }
+                      .distinct()
+                      .take(80)
+                  val l = ArrayList<String>(listOf("Jarvis", "Hey Jarvis", "open", "alarm", "timer", "volume", "brightness", "Bluetooth", "Wi-Fi", "mobile data"))
+                  l.addAll(labels)
+                  bias = l
+                  return l
+              }
+
+              // ---------- phone controls ----------
+
+              private fun device(s: String): Boolean {
+                  val verb = Regex("\\b(?:turn|switch|enable|disable|toggle|open|connect|disconnect|start|stop)\\b|\\bon\\b|\\boff\\b").containsMatchIn(s)
+                  if (s.contains("brightness") || (s.contains("screen") && Regex("\\b(?:dim|brighten|brighter|darker)\\b").containsMatchIn(s))) {
+                      setBrightness(s)
+                      return true
+                  }
+                  if (Regex("\\bvolume\\b|\\blouder\\b|\\bquieter\\b|\\bmute\\b|\\bunmute\\b").containsMatchIn(s)) {
+                      setVolume(s)
+                      return true
+                  }
+                  if (verb && Regex("\\bwi-?\\s?fi\\b|\\bwireless\\b").containsMatchIn(s)) {
+                      say("Opening the Wi-Fi panel. Android won’t let apps flip Wi-Fi on their own, so tap the switch, boss.")
+                      launchIntent(Intent(Settings.Panel.ACTION_INTERNET_CONNECTIVITY), "Wi-Fi and mobile data")
+                      return true
+                  }
+                  if (verb && Regex("\\bbluetooth\\b").containsMatchIn(s)) {
+                      say("Opening Bluetooth settings. Android needs you to tap the switch, boss.")
+                      launchIntent(Intent(Settings.ACTION_BLUETOOTH_SETTINGS), "Bluetooth settings")
+                      return true
+                  }
+                  if (Regex("\\bmobile data\\b|\\bcellular\\b|(?:turn|switch) (?:on|off) (?:my |the )?(?:data|internet)").containsMatchIn(s)) {
+                      say("Opening the connectivity panel. Tap the mobile data switch, boss.")
+                      launchIntent(Intent(Settings.Panel.ACTION_INTERNET_CONNECTIVITY), "Wi-Fi and mobile data")
+                      return true
+                  }
+                  return false
+              }
+
+              private fun setBrightness(s: String) {
+                  if (!Settings.System.canWrite(this)) {
+                      say("I need permission to change brightness. Opening the page, boss. Switch Jarvis on.")
+                      launchIntent(Intent(Settings.ACTION_MANAGE_WRITE_SETTINGS, Uri.parse("package:$packageName")), "Allow Jarvis to change settings")
+                      return
+                  }
+                  val cr = contentResolver
+                  val cur = Settings.System.getInt(cr, Settings.System.SCREEN_BRIGHTNESS, 128)
+                  val pct = Regex("(\\d{1,3})").find(s)?.groupValues?.get(1)?.toIntOrNull()
+                  if (s.contains("auto")) {
+                      Settings.System.putInt(cr, Settings.System.SCREEN_BRIGHTNESS_MODE, Settings.System.SCREEN_BRIGHTNESS_MODE_AUTOMATIC)
+                      say("Automatic brightness is on, boss.")
+                      return
+                  }
+                  val target = when {
+                      Regex("\\bmax(?:imum)?\\b|\\bfull\\b|brightest|highest").containsMatchIn(s) -> 255
+                      Regex("\\bmin(?:imum)?\\b|lowest|darkest").containsMatchIn(s) -> 10
+                      pct != null -> (pct.coerceIn(0, 100) * 255 / 100).coerceIn(5, 255)
+                      Regex("\\b(?:up|increase|brighter|higher|raise|brighten)\\b").containsMatchIn(s) -> min(255, cur + 51)
+                      Regex("\\b(?:down|decrease|dim|lower|darker|reduce)\\b").containsMatchIn(s) -> max(5, cur - 51)
+                      else -> -1
+                  }
+                  if (target < 0) {
+                      say("Give me a number, or say up, down, max or minimum, boss.")
+                      return
+                  }
+                  Settings.System.putInt(cr, Settings.System.SCREEN_BRIGHTNESS_MODE, Settings.System.SCREEN_BRIGHTNESS_MODE_MANUAL)
+                  Settings.System.putInt(cr, Settings.System.SCREEN_BRIGHTNESS, target)
+                  say("Brightness set to ${target * 100 / 255} percent.")
+              }
+
+              private fun setVolume(s: String) {
+                  val am = getSystemService(AudioManager::class.java)
+                  val stream = when {
+                      s.contains("ringtone") || s.contains("ringer") -> AudioManager.STREAM_RING
+                      s.contains("alarm") -> AudioManager.STREAM_ALARM
+                      else -> AudioManager.STREAM_MUSIC
+                  }
+                  val top = am.getStreamMaxVolume(stream)
+                  val cur = am.getStreamVolume(stream)
+                  val pct = Regex("(\\d{1,3})").find(s)?.groupValues?.get(1)?.toIntOrNull()
+                  val step = max(1, top / 6)
+                  val target = when {
+                      Regex("\\bunmute\\b").containsMatchIn(s) -> top / 2
+                      Regex("\\bmute\\b|\\bsilent\\b|\\bzero\\b").containsMatchIn(s) -> 0
+                      Regex("\\bmax(?:imum)?\\b|\\bfull\\b|\\bloudest\\b").containsMatchIn(s) -> top
+                      pct != null -> pct.coerceIn(0, 100) * top / 100
+                      Regex("\\b(?:up|louder|increase|higher|raise)\\b").containsMatchIn(s) -> min(top, cur + step)
+                      Regex("\\b(?:down|quieter|decrease|lower|reduce)\\b").containsMatchIn(s) -> max(0, cur - step)
+                      else -> -1
+                  }
+                  if (target < 0) {
+                      say("Give me a number, or say up, down, max or mute, boss.")
+                      return
+                  }
+                  try {
+                      am.setStreamVolume(stream, target, AudioManager.FLAG_SHOW_UI)
+                      say("Volume set to ${if (top == 0) 0 else target * 100 / top} percent.")
+                  } catch (e: SecurityException) {
+                      say("Android won’t let me change that volume without Do Not Disturb access, boss.")
+                  }
+              }
+
+              // ---------- the brain ----------
+
+              private fun sys(): String {
+                  val facts = (prefs.getString("facts", "") ?: "").split("\n").filter { it.isNotBlank() }
+                  var p = "You are Jarvis, a sharp, warm, slightly witty voice assistant. Address the user as boss. " +
+                      "You are spoken aloud: plain sentences only, no markdown, lists, links or citations. " +
+                      "Answer in one to three short sentences and start with the answer. Think carefully, check any math, " +
+                      "and ask one short clarifying question if the request is ambiguous. Use the web only for anything current, " +
+                      "and never invent facts. Notice emotional cues, and acknowledge them " +
+                      "briefly and tentatively only when they are clear; never diagnose. Reply in the language the user speaks. " +
+                      "Now: ${Date()}."
+                  if (facts.isNotEmpty()) p += "\nThings the user told you:\n- " + facts.joinToString("\n- ")
+                  return p
+              }
+
+              private val webRe = Regex("\\b(?:today|tonight|tomorrow|yesterday|latest|news|weather|forecast|score|scores|price|prices|stock|stocks|crypto|bitcoin|exchange rate|currently|right now|this week|this year|2025|2026|who won|current|trending|release date|near me|open now|results?|live|updates?|happening)\\b")
+
+              /** Searching the web is slow, so by default Jarvis only does it for questions that need fresh facts. */
+              private fun needsWeb(q: String): Boolean = when (prefs.getString("web", "auto")) {
+                  "always" -> true
+                  "off" -> false
+                  else -> webRe.containsMatchIn(q.lowercase())
+              }
+
+              private fun ask(q: String) {
+                  val provider = prefs.getString("provider", "openai") ?: "openai"
+                  val key = prefs.getString("key_$provider", "") ?: ""
+                  if (key.isBlank()) {
+                      val nice = when (provider) { "claude" -> "Claude"; "groq" -> "Groq"; else -> "ChatGPT" }
+                      say("Open the Jarvis app and add your $nice key first.")
+                      return
+                  }
+                  JarvisBus.changeState("thinking")
+                  history.put(JSONObject().put("role", "user").put("content", q))
+                  while (history.length() > 12) {
+                      history.remove(0)
+                      history.remove(0)
+                  }
+                  val snapshot = JSONArray(history.toString())
+                  val web = needsWeb(q)
+                  val token = ++askToken
+                  streamStarted = false
+                  Thread {
+                      val full = StringBuilder()
+                      var cursor = 0
+                      fun emit(last: Boolean) {
+                          var from = cursor
+                          while (true) {
+                              val m = sentenceEnd.find(full, from) ?: break
+                              val end = m.range.last + 1
+                              if (end - cursor < 24) {
+                                  from = end
+                                  continue
+                              }
+                              val seg = full.substring(cursor, end)
+                              cursor = end
+                              from = end
+                              main.post { onSegment(seg, token) }
+                          }
+                          if (last && cursor < full.length) {
+                              val seg = full.substring(cursor)
+                              cursor = full.length
+                              main.post { onSegment(seg, token) }
+                          }
+                      }
+                      var error: String? = null
+                      try {
+                          askStream(provider, key, web, snapshot) { piece ->
+                              full.append(piece)
+                              emit(false)
+                          }
+                          emit(true)
+                      } catch (e: Exception) {
+                          error = e.message ?: "unknown error"
+                      }
+                      val problem = error
+                      val answer = cleanSeg(full.toString())
+                      main.post {
+                          if (token != askToken) return@post
+                          if (!streamStarted) {
+                              history.remove(history.length() - 1)
+                              say(if (problem != null) "Sorry boss, I couldn’t reach my brain. $problem" else "I came up empty, boss.")
+                          } else {
+                              if (answer.isNotEmpty()) history.put(JSONObject().put("role", "assistant").put("content", answer))
+                              endSpeech()
+                          }
+                      }
+                  }.start()
+              }
+
+              /** A finished sentence from the model: speak it right away while the rest is still arriving. */
+              private fun onSegment(raw: String, token: Int) {
+                  if (token != askToken) return
+                  val seg = cleanSeg(raw)
+                  if (seg.isEmpty()) return
+                  if (!streamStarted) {
+                      streamStarted = true
+                      beginSpeech()
+                      log("Jarvis: $seg")
+                  } else {
+                      JarvisBus.append(seg)
+                  }
+                  enqueue(seg)
+              }
+
+              private fun cleanSeg(t: String): String =
+                  t.replace(Regex("\\[([^\\]]*)\\]\\([^)]*\\)"), "\$1")
+                      .replace(Regex("https?://\\S+"), "")
+                      .replace(Regex("\\[\\d+\\]"), "")
+                      .replace(Regex("[*#`_>]"), "")
+                      .replace(Regex("\\s+"), " ")
+                      .trim()
+
+              private fun errMsg(code: Int, text: String): String =
+                  "HTTP $code " + runCatching { JSONObject(text).getJSONObject("error").getString("message") }.getOrDefault("")
+
+              private fun askStream(provider: String, key: String, web: Boolean, msgs: JSONArray, onText: (String) -> Unit) {
+                  when (provider) {
+                      "claude" -> streamClaude(key, web, msgs, onText)
+                      "groq" -> streamGroq(key, web, msgs, onText)
+                      else -> streamOpenAI(key, web, msgs, onText)
+                  }
+              }
+
+              private fun streamGroq(key: String, web: Boolean, msgs: JSONArray, onText: (String) -> Unit) {
+                  val saved = prefs.getString("model", "groq/compound-mini") ?: "groq/compound-mini"
+                  val order = if (web) {
+                      (listOf(saved) + listOf("groq/compound-mini", "groq/compound", "openai/gpt-oss-120b", "llama-3.3-70b-versatile")).distinct()
+                  } else {
+                      listOf("llama-3.3-70b-versatile", "openai/gpt-oss-120b", "groq/compound-mini")
+                  }
+                  val all = JSONArray().put(JSONObject().put("role", "system").put("content", sys()))
+                  for (i in 0 until msgs.length()) all.put(msgs.getJSONObject(i))
+                  var last = ""
+                  for (model in order) {
+                      val body = JSONObject().put("model", model).put("messages", all).put("stream", true)
+                      val (code, err) = streamPost("https://api.groq.com/openai/v1/chat/completions", body, mapOf("authorization" to "Bearer $key"), this::choiceDelta, this::choiceWhole, onText)
+                      if (code in 200..299) {
+                          if (web && model != saved) prefs.edit().putString("model", model).apply()
+                          return
+                      }
+                      last = errMsg(code, err)
+                      if (code != 404 && !unavailable.containsMatchIn(last)) throw Exception(last)
+                  }
+                  throw Exception(last)
+              }
+
+              private fun streamOpenAI(key: String, web: Boolean, msgs: JSONArray, onText: (String) -> Unit) {
+                  val first = prefs.getString("omodel", "gpt-5.5") ?: "gpt-5.5"
+                  val order = (listOf(first) + listOf("gpt-5.5", "gpt-6-astra", "gpt-6.2-astra")).distinct()
+                  var last = ""
+                  for (model in order) {
+                      val body = JSONObject().put("model", model).put("instructions", sys()).put("input", msgs).put("stream", true)
+                      if (web) body.put("tools", JSONArray().put(JSONObject().put("type", "web_search")))
+                      val (code, err) = streamPost("https://api.openai.com/v1/responses", body, mapOf("authorization" to "Bearer $key"), this::openaiDelta, this::openaiWhole, onText)
+                      if (code in 200..299) {
+                          if (model != first) prefs.edit().putString("omodel", model).apply()
+                          return
+                      }
+                      last = errMsg(code, err)
+                      if (code != 404 && !unavailable.containsMatchIn(last)) throw Exception(last)
+                  }
+                  throw Exception(last)
+              }
+
+              private fun streamClaude(key: String, web: Boolean, msgs: JSONArray, onText: (String) -> Unit) {
+                  val body = JSONObject().put("model", "claude-sonnet-5-5").put("max_tokens", 600).put("system", sys()).put("messages", msgs).put("stream", true)
+                  if (web) body.put("tools", JSONArray().put(JSONObject().put("type", "web_search_20250305").put("name", "web_search").put("max_uses", 3)))
+                  val (code, err) = streamPost("https://api.anthropic.com/v1/messages", body, mapOf("x-api-key" to key, "anthropic-version" to "2023-06-01"), this::claudeDelta, this::claudeWhole, onText)
+                  if (code !in 200..299) throw Exception(errMsg(code, err))
+              }
+
+              private fun choiceDelta(j: JSONObject): String? {
+                  val d = j.optJSONArray("choices")?.optJSONObject(0)?.optJSONObject("delta") ?: return null
+                  return if (d.isNull("content")) null else d.optString("content")
+              }
+
+              private fun choiceWhole(j: JSONObject): String =
+                  j.optJSONArray("choices")?.optJSONObject(0)?.optJSONObject("message")?.optString("content") ?: ""
+
+              private fun openaiDelta(j: JSONObject): String? =
+                  if (j.optString("type") == "response.output_text.delta") j.optString("delta") else null
+
+              private fun openaiWhole(j: JSONObject): String {
+                  val out = j.optJSONArray("output") ?: return ""
+                  val sb = StringBuilder()
+                  for (i in 0 until out.length()) {
+                      val item = out.optJSONObject(i) ?: continue
+                      if (item.optString("type") != "message") continue
+                      val parts = item.optJSONArray("content") ?: continue
+                      for (k in 0 until parts.length()) {
+                          val p = parts.optJSONObject(k) ?: continue
+                          if (p.optString("type") == "output_text") sb.append(p.optString("text"))
+                      }
+                  }
+                  return sb.toString()
+              }
+
+              private fun claudeDelta(j: JSONObject): String? {
+                  if (j.optString("type") != "content_block_delta") return null
+                  val d = j.optJSONObject("delta") ?: return null
+                  return if (d.optString("type") == "text_delta") d.optString("text") else null
+              }
+
+              private fun claudeWhole(j: JSONObject): String {
+                  val blocks = j.optJSONArray("content") ?: return ""
+                  val sb = StringBuilder()
+                  for (i in 0 until blocks.length()) {
+                      val b = blocks.optJSONObject(i) ?: continue
+                      if (b.optString("type") == "text") sb.append(b.optString("text"))
+                  }
+                  return sb.toString()
+              }
+
+              /** Sends the request and hands over text as it streams in. Falls back to a plain reply if the server doesn't stream. */
+              private fun streamPost(
+                  url: String,
+                  body: JSONObject,
+                  headers: Map<String, String>,
+                  delta: (JSONObject) -> String?,
+                  whole: (JSONObject) -> String,
+                  onText: (String) -> Unit
+              ): Pair<Int, String> {
+                  val c = URL(url).openConnection() as HttpURLConnection
+                  c.requestMethod = "POST"
+                  c.connectTimeout = 8000
+                  c.readTimeout = 30000
+                  c.doOutput = true
+                  c.setRequestProperty("content-type", "application/json")
+                  c.setRequestProperty("accept", "text/event-stream")
+                  headers.forEach { (k, v) -> c.setRequestProperty(k, v) }
+                  c.outputStream.use { it.write(body.toString().toByteArray()) }
+                  val code = c.responseCode
+                  if (code !in 200..299) return Pair(code, c.errorStream?.bufferedReader()?.use { it.readText() } ?: "")
+                  c.inputStream.bufferedReader().use { r ->
+              
